@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# Browse local Claude Code sessions and resume the selected session.
+#   claude-pick          Open the interactive picker.
+#   claude-pick --list   Print the session list.
+import argparse
+import curses
+import json
+import os
+import signal
+import stat
+import sys
+import tempfile
+import time
+import unicodedata
+
+PROJ = os.path.expanduser("~/.claude/projects")
+CACHE = os.path.expanduser("~/.cache/claude-pick-v3.json")
+
+def display(text):
+    """Keep control characters from changing the terminal or splitting a row."""
+    return "".join(char if char.isprintable() else " " for char in text)
+
+def clip(text, width):
+    cells = 0
+    for index, char in enumerate(text):
+        if unicodedata.category(char) in ("Mn", "Me"):
+            continue
+        size = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        if cells + size > width:
+            return text[:index] + " " * (width - cells)
+        cells += size
+    return text + " " * (width - cells)
+
+def user_text(message):
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str) and text.strip():
+                    return text.strip()
+    return ""
+
+
+def read_meta(log):
+    cwd = custom = summary = first = ""
+    for line in log:
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        directory = record.get("cwd")
+        if (not cwd and isinstance(directory, str) and os.path.isabs(directory)
+                and "\x00" not in directory):
+            cwd = directory
+        kind = record.get("type")
+        if kind == "custom-title":
+            title = record.get("customTitle")
+            if isinstance(title, str) and title.strip():
+                custom = title.strip()
+        elif kind == "summary":
+            title = record.get("summary")
+            if isinstance(title, str) and title.strip():
+                summary = title.strip()
+        elif kind == "user" and not first:
+            first = user_text(record.get("message"))
+    return [cwd, custom or summary or first or "(untitled)"]
+
+
+def log_paths():
+    try:
+        projects = os.listdir(PROJ)
+    except FileNotFoundError:
+        return
+    for project in projects:
+        if project.startswith("."):
+            continue
+        directory = os.path.join(PROJ, project)
+        try:
+            names = os.listdir(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            print(f"Skipping project: {exc}", file=sys.stderr)
+            continue
+        for name in names:
+            if name.endswith(".jsonl") and not name.startswith("."):
+                yield os.path.join(directory, name)
+
+
+def open_nonblocking(path, flags):
+    # A FIFO can replace a regular file between discovery and open.
+    return os.open(path, flags | os.O_NONBLOCK)
+
+
+def load_cache():
+    try:
+        with open(CACHE, encoding="utf-8", opener=open_nonblocking) as source:
+            if stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                data = json.load(source)
+                if isinstance(data, dict):
+                    return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def save_cache(entries):
+    directory = os.path.dirname(CACHE)
+    temporary = None
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                         delete=False) as target:
+            temporary = target.name
+            json.dump(entries, target)
+        os.replace(temporary, CACHE)
+        temporary = None
+    except OSError:
+        pass  # The picker can run with a read-only home.
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def scan(show_progress=False):
+    cache = load_cache()
+    rows, entries = [], {}
+    for path in log_paths():
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace", opener=open_nonblocking) as log:
+                info = os.fstat(log.fileno())
+                if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                    continue
+                key = (f"{path}|{info.st_dev}|{info.st_ino}|{info.st_size}"
+                       f"|{info.st_mtime_ns}|{info.st_ctime_ns}")
+                meta = cache.get(key)
+                if not (isinstance(meta, list) and len(meta) == 2
+                        and all(isinstance(s, str) for s in meta)
+                        and "\x00" not in meta[0] and meta[1].strip()):
+                    if show_progress:
+                        print("Scanning session titles ...", flush=True)
+                        show_progress = False
+                    meta = read_meta(log)
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+        except OSError as exc:
+            print(f"Skipping session: {exc}", file=sys.stderr)
+            continue
+        entries[key] = meta
+        rows.append({"uuid": os.path.basename(path)[:-6], "mtime": info.st_mtime,
+                     "mtime_ns": info.st_mtime_ns, "size": info.st_size, "cwd": meta[0],
+                     "proj": os.path.basename(os.path.dirname(path)), "title": meta[1]})
+    if entries != cache:
+        save_cache(entries)
+    rows.sort(key=lambda row: row["mtime_ns"], reverse=True)
+    return rows
+
+def fmt(r):
+    d = time.strftime("%m-%d %H:%M", time.localtime(r["mtime"]))
+    mb = r["size"] / 1048576
+    proj = r["proj"][-12:]
+    if r["cwd"]:
+        proj = os.path.basename(os.path.normpath(r["cwd"])) or os.sep
+    return d, f"{mb:6.1f}M", display(proj), display(r["title"])
+
+def launch(r, remote_control):
+    session = r["uuid"]
+    if not session or session.startswith("-"):
+        print("claude-pick: invalid session ID", file=sys.stderr)
+        return 1
+    # Anchor relative PATH entries before entering the session directory.
+    search = [os.path.abspath(os.path.join(entry, "claude")) for entry in os.get_exec_path()]
+    if os.path.isabs(r["cwd"]):
+        try:
+            os.chdir(r["cwd"])
+        except (OSError, ValueError):
+            pass  # The recorded directory is unavailable. Keep the current one.
+    command = ["claude", "--resume", session]
+    if remote_control:
+        command.append("--remote-control")
+    failure = None
+    for candidate in search:
+        try:
+            os.execv(candidate, command)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            failure = exc
+    if failure:
+        print(f"claude-pick: cannot run claude: {failure.strerror}", file=sys.stderr)
+        return 126
+    print("claude-pick: claude was not found on PATH", file=sys.stderr)
+    return 127
+
+def ui(stdscr, rows):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    selected, accent = curses.A_REVERSE, curses.A_BOLD
+    if curses.has_colors():
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            curses.init_pair(2, curses.COLOR_CYAN, -1)
+            selected, accent = curses.color_pair(1), curses.color_pair(2)
+        except curses.error:
+            pass
+    fields = ("title", "cwd", "uuid")
+    entries = [(r, tuple(display(r[k]).casefold() for k in fields)) for r in rows]
+    q, sel, top = "", 0, 0
+    while True:
+        h, w = stdscr.getmaxyx()
+        if h < 4 or w < 2:
+            raise curses.error("the picker needs at least 4 rows and 2 columns")
+        ql = q.casefold()
+        shown = [r for r, values in entries if not ql or any(ql in value for value in values)]
+        sel = max(0, min(sel, len(shown) - 1))
+        list_h = h - 3
+        if sel < top: top = sel
+        if sel >= top + list_h: top = sel - list_h + 1
+        stdscr.erase()
+
+        def draw(y, text, attr=0):
+            visible = text.encode(stdscr.encoding, "replace").decode(stdscr.encoding)
+            stdscr.addstr(y, 0, clip(visible, w - 1), attr)
+
+        draw(0, f" Claude sessions: {len(rows)} total, {len(shown)} matching", accent | curses.A_BOLD)
+        draw(1, f" Search: {q}")
+        for i, r in enumerate(shown[top:top + list_h]):
+            d, mb, proj, title = fmt(r)
+            line = f" {d}  {mb}  {clip(proj, 14)}  {title}"
+            attr = selected if top + i == sel else 0
+            draw(2 + i, line, attr)
+        draw(h - 1, " Up/Down: select   Enter: open   Type to search   Backspace: delete   Esc: quit", accent)
+        stdscr.refresh()
+        k = stdscr.get_wch()
+        if k in (curses.KEY_UP, 259):        sel -= 1
+        elif k in (curses.KEY_DOWN, 258):    sel += 1
+        elif k == curses.KEY_PPAGE:          sel -= list_h
+        elif k == curses.KEY_NPAGE:          sel += list_h
+        elif k in (curses.KEY_HOME,):        sel = 0
+        elif k in (curses.KEY_END,):         sel = len(shown) - 1
+        elif k in ("\n", "\r", curses.KEY_ENTER, 10, 13):
+            if shown: return shown[sel]
+        elif k in ("\x1b",):                 return None
+        elif k in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, 8): q = q[:-1]; sel = 0
+        elif isinstance(k, str) and k.isprintable(): q += k; sel = 0
+
+def main():
+    parser = argparse.ArgumentParser(description="Browse local Claude Code sessions.", allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--list", action="store_true", help="print the session list and exit")
+    modes.add_argument("--remote-control", action="store_true", help="enable Remote Control on resume")
+    args = parser.parse_args()
+    try:
+        rows = scan(show_progress=not args.list)
+    except OSError as exc:
+        print(f"claude-pick: cannot scan sessions: {display(str(exc))}", file=sys.stderr)
+        return 1
+    if args.list:
+        sys.stdout.reconfigure(errors="backslashreplace")
+        for r in rows:
+            d, mb, proj, title = fmt(r)
+            print(f"{d}  {mb}  {display(r['uuid'][:8])}  {clip(proj, 14)}  {title[:60]}")
+        print(f"{len(rows)} {'session' if len(rows) == 1 else 'sessions'}")
+        return 0
+    if not rows:
+        print("No sessions found")
+        return 0
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("claude-pick: the picker needs a terminal. Use --list to print sessions.", file=sys.stderr)
+        return 1
+    try:
+        r = curses.wrapper(ui, rows)
+    except curses.error as exc:
+        print(f"claude-pick: {exc}", file=sys.stderr)
+        return 1
+    if r is None:
+        print("Cancelled")
+        return 0
+    return launch(r, args.remote_control)
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
