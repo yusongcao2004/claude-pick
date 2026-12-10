@@ -1,5 +1,7 @@
 # claude-pick
 
+English · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md)
+
 I use this terminal picker to find a local Claude Code session by its title, working directory or session ID. It shows the most recently modified session first, with the project folder, file size and modification time beside each title.
 
 ## Run from a clone
